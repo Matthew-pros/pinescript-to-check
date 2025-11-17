@@ -1,0 +1,136 @@
+//@version=6
+strategy("RP Profits ORB + Sweep Optimized", overlay=true, default_qty_type=strategy.percent_of_equity, default_qty_value=5, initial_capital=1000000)
+
+// ===== INPUTS =====
+rrr_mult      = input.float(3.0, "Reward-to-Risk Ratio", step=0.1)
+showORB       = input.bool(true, "Show ORB Zone")
+minORBRange   = input.float(5, "Minimum ORB Range")   // sníženo pro více obchodů
+sweepLookback = input.int(50, "Bars lookback for sweep")
+minSweepPct   = input.float(0.3, "Sweep size % of session")  // sníženo z 0.5
+minVol        = input.float(0, "Minimum volume filter (0=off)")
+
+// ===== TIME EST =====
+estTZ = "America/New_York"
+tEST = time(timeframe.period, "", estTZ)
+currYear  = year(tEST)
+currMonth = month(tEST)
+currDay   = dayofmonth(tEST)
+newDayEST = ta.change(dayofmonth(tEST)) != 0
+
+// ===== ORB SESSION =====
+sessStart = timestamp(estTZ, currYear, currMonth, currDay, 8, 0)
+sessEnd   = timestamp(estTZ, currYear, currMonth, currDay, 8, 15)
+inORB = time >= sessStart and time < sessEnd
+
+// ===== ORB VARIABLES =====
+var float orbHigh = na
+var float orbLow  = na
+var float orbMid  = na
+var bool brokenHigh = false
+var bool retestedHigh = false
+var bool brokenLow = false
+var bool retestedLow = false
+var bool longEntered = false
+var bool shortEntered = false
+
+if newDayEST
+    orbHigh := na
+    orbLow := na
+    orbMid := na
+    brokenHigh := false
+    retestedHigh := false
+    brokenLow := false
+    retestedLow := false
+    longEntered := false
+    shortEntered := false
+
+if inORB
+    orbHigh := na(orbHigh) ? high : math.max(orbHigh, high)
+    orbLow  := na(orbLow)  ? low  : math.min(orbLow, low)
+    orbMid  := (orbHigh + orbLow) / 2
+
+// ===== PLOT ORB =====
+pHigh = plot(showORB ? orbHigh : na, color=color.green, linewidth=2, title="ORB High")
+pLow  = plot(showORB ? orbLow  : na, color=color.red, linewidth=2, title="ORB Low")
+pMid  = plot(showORB ? orbMid  : na, color=color.blue, linewidth=1, title="ORB Mid")
+fill(pHigh, pLow, color=color.new(color.yellow, 80), title="ORB Zone")
+
+// ===== AFTER ORB SESSION =====
+afterORB = time >= sessEnd
+
+// ===== BREAKOUT LOGIC =====
+volOK = minVol <= 0 or volume >= minVol
+validORB = not na(orbHigh) and (orbHigh - orbLow) >= minORBRange
+
+if afterORB and not brokenHigh and close > orbHigh and volOK and validORB
+    brokenHigh := true
+if afterORB and not brokenLow and close < orbLow and volOK and validORB
+    brokenLow := true
+
+// ===== RETEST LOGIC (flexible) =====
+if brokenHigh and not retestedHigh and low <= orbMid and close > orbMid
+    retestedHigh := true
+if brokenLow and not retestedLow and high >= orbMid and close < orbMid
+    retestedLow := true
+
+// ===== ENTRIES =====
+longORB = brokenHigh and retestedHigh
+shortORB = brokenLow and retestedLow
+
+if longORB
+    strategy.entry("ORB Long", strategy.long)
+if shortORB
+    strategy.entry("ORB Short", strategy.short)
+
+// ===== STOP LOSS & TP =====
+if strategy.position_size > 0 and strategy.opentrades.entry_id(strategy.opentrades - 1) == "ORB Long"
+    risk = orbHigh - orbLow
+    strategy.exit("Exit ORB Long", from_entry="ORB Long", stop=orbLow, limit=strategy.position_avg_price + risk * rrr_mult)
+if strategy.position_size < 0 and strategy.opentrades.entry_id(strategy.opentrades - 1) == "ORB Short"
+    risk = orbHigh - orbLow
+    strategy.exit("Exit ORB Short", from_entry="ORB Short", stop=orbHigh, limit=strategy.position_avg_price - risk * rrr_mult)
+
+// ===== SESSION LEVELS =====
+asiaHigh = request.security(syminfo.tickerid, "15", ta.highest(high, 20))
+asiaLow  = request.security(syminfo.tickerid, "15", ta.lowest(low, 20))
+londonHigh = request.security(syminfo.tickerid, "15", ta.highest(high, 20))
+londonLow  = request.security(syminfo.tickerid, "15", ta.lowest(low, 20))
+nyHighPrev = request.security(syminfo.tickerid, "15", ta.highest(high, 20))
+nyLowPrev  = request.security(syminfo.tickerid, "15", ta.lowest(low, 20))
+
+plot(asiaHigh, color=color.new(color.orange, 50), title="Asia High")
+plot(asiaLow,  color=color.new(color.orange, 50), title="Asia Low")
+plot(londonHigh, color=color.new(color.purple, 50), title="London High")
+plot(londonLow,  color=color.new(color.purple, 50), title="London Low")
+plot(nyHighPrev, color=color.new(color.blue, 50), title="NY Previous High")
+plot(nyLowPrev,  color=color.new(color.blue, 50), title="NY Previous Low")
+
+// ===== LIQUIDITY SWEEP =====
+untestedHigh = math.max(math.max(asiaHigh, londonHigh), nyHighPrev)
+untestedLow  = math.min(math.min(asiaLow, londonLow), nyLowPrev)
+sessionRange = untestedHigh - untestedLow
+
+bullSweep = close < untestedLow and high > untestedLow and afterORB and (high-low) >= sessionRange*minSweepPct
+bearSweep = close > untestedHigh and low < untestedHigh and afterORB and (high-low) >= sessionRange*minSweepPct
+
+bullConfirm = bullSweep and close > untestedLow
+bearConfirm = bearSweep and close < untestedHigh
+
+if bullConfirm
+    strategy.entry("Sweep Long", strategy.long)
+if bearConfirm
+    strategy.entry("Sweep Short", strategy.short)
+
+// SL & TP Sweep
+if strategy.position_size > 0 and strategy.opentrades.entry_id(strategy.opentrades - 1) == "Sweep Long"
+    sweepRisk = untestedLow - low
+    strategy.exit("Exit Sweep Long", from_entry="Sweep Long", stop=low, limit=strategy.position_avg_price + sweepRisk * rrr_mult)
+if strategy.position_size < 0 and strategy.opentrades.entry_id(strategy.opentrades - 1) == "Sweep Short"
+    sweepRisk = high - untestedHigh
+    strategy.exit("Exit Sweep Short", from_entry="Sweep Short", stop=high, limit=strategy.position_avg_price - sweepRisk * rrr_mult)
+
+// ===== ALERTS =====
+alertcondition(longORB, title="ORB Long", message="ORB Break & Retest LONG")
+alertcondition(shortORB, title="ORB Short", message="ORB Break & Retest SHORT")
+alertcondition(bullConfirm, title="Sweep Long", message="Liquidity Sweep LONG")
+alertcondition(bearConfirm, title="Sweep Short", message="Liquidity Sweep SHORT")
